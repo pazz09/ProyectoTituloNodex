@@ -11,6 +11,7 @@ import {
   Layers,
   ListChecks,
   Loader2,
+  RefreshCw,
   RotateCcw,
   ScanSearch,
   ShieldAlert,
@@ -44,6 +45,7 @@ const ICONOS: Record<NombreNodo, typeof Sparkles> = {
   agente_ingeniero_mitigacion: Terminal,
   tool_validar_comandos: CheckCircle2,
   agente_auditor_final: Gauge,
+  tool_corregir_diagnostico: RefreshCw,
 }
 
 /** Barras proporcionales al máximo de la serie, como en la referencia. */
@@ -127,6 +129,21 @@ function CuerpoNodo({ nodo, detalle, visita }: { nodo: NombreNodo; detalle: Reco
     )
   }
 
+  if (nodo === 'tool_corregir_diagnostico') {
+    // NODEX final, Fase B (B2): el auditor contradijo el veredicto consolidado.
+    const cambios = lista(detalle.historial_correcciones) as { clase_anterior?: string; clase_nueva?: string }[]
+    const c = cambios[cambios.length - 1] ?? {}
+    return (
+      <>
+        <p>
+          El auditor cambió el veredicto ({c.clase_anterior ?? 'sin veredicto'} → {c.clase_nueva ?? 'sin veredicto'}).
+          Corregí el diagnóstico y voy a rediseñar la mitigación.
+        </p>
+        <p className="faint">{String(detalle.diagnostico_corregido ?? '')}</p>
+      </>
+    )
+  }
+
   if (nodo === 'tool_consultar_rag') {
     const precedentes = lista(detalle.contexto_rag)
     const tecnicas = lista(detalle.tecnicas_mitre) as { meta: { technique_id: string; name: string } }[]
@@ -137,7 +154,9 @@ function CuerpoNodo({ nodo, detalle, visita }: { nodo: NombreNodo; detalle: Reco
             ? 'No hay casos anteriores parecidos en la memoria.'
             : `Encontré ${precedentes.length} caso(s) anterior(es) con una firma parecida.`}
           {' '}
-          {tecnicas.length === 0
+          {detalle.rag_omitido
+            ? 'No consulté técnicas de ATT&CK: no hay una hipótesis de seguridad que verificar.'
+            : tecnicas.length === 0
             ? 'Ninguna técnica de ATT&CK superó el umbral de similitud.'
             : `Recuperé ${tecnicas.length} técnica(s) de MITRE ATT&CK relacionadas.`}
         </p>
@@ -233,6 +252,15 @@ function CuerpoNodo({ nodo, detalle, visita }: { nodo: NombreNodo; detalle: Reco
       ? 'Anomalía operativa (sin evidencia de seguridad)'
       : 'Sin anomalías'
   const IconoVeredicto = hayIncidente ? ShieldAlert : hayAnomalia ? AlertTriangle : ShieldCheck
+  // Auditor reforzado: evaluación de cada grupo con señal; se muestran los que calzan con un patrón.
+  const grupos = lista(detalle.evaluacion_grupos) as {
+    group_id: string
+    explicacion_maliciosa?: string
+    patron_lista?: string
+  }[]
+  const calces = grupos.filter(
+    (g) => g.patron_lista && !['ninguno', 'no_indicado', 'fuera_de_lista'].includes(g.patron_lista),
+  )
   return (
     <>
       <div className={`verdict ${nivel}`} style={{ margin: '0 -20px 0', borderRadius: 0, borderTop: 0, borderRight: 0, borderBottom: 0 }}>
@@ -260,6 +288,21 @@ function CuerpoNodo({ nodo, detalle, visita }: { nodo: NombreNodo; detalle: Reco
         </div>
       </div>
       <p>{String(detalle.evaluacion_auditor ?? 'Sin evaluación registrada.')}</p>
+      {grupos.length > 0 && (
+        <p className="faint">
+          {calces.length === 0
+            ? `Evalué ${grupos.length} grupo(s) de eventos poco frecuentes: ninguno calza con un patrón de ataque de la lista.`
+            : `Evalué ${grupos.length} grupo(s) de eventos poco frecuentes: ${calces.length} calza(n) con un patrón de ataque.`}
+        </p>
+      )}
+      {calces.map((g) => (
+        <p key={g.group_id} className="faint">
+          <span className="chip warn mono">
+            {g.group_id} · {g.patron_lista}
+          </span>{' '}
+          {g.explicacion_maliciosa}
+        </p>
+      ))}
     </>
   )
 }
@@ -508,6 +551,34 @@ export function ConversacionView({
                   </div>
                   <div className="msg-cuerpo">
                     <CuerpoNodo nodo={m.nodo} detalle={m.detalle} visita={m.visita} />
+                  </div>
+                </div>
+              )
+            }
+
+            if (m.rol === 'registro') {
+              return (
+                <div className="msg msg-agente" key={m.id} id="registro-manual">
+                  <div className="msg-cabecera">
+                    <span className="icono">
+                      <FileText size={15} />
+                    </span>
+                    <strong>
+                      {m.registrado ? 'Registrado para las métricas' : 'No entra a las métricas'}
+                    </strong>
+                    <time>{m.hora}</time>
+                  </div>
+                  <div className="msg-cuerpo">
+                    <p>
+                      {m.registrado && m.caso ? (
+                        <>
+                          Caso <strong className="mono">{m.caso}</strong>, análisis nº {m.repeticion}. Las
+                          métricas (precisión, exhaustividad, F1…) aparecen en el módulo Resultados.
+                        </>
+                      ) : (
+                        m.motivo
+                      )}
+                    </p>
                   </div>
                 </div>
               )

@@ -1,5 +1,5 @@
 /**
- * Catálogo de los 7 nodos reales del grafo: su nombre en el backend, cómo se
+ * Catálogo de los 9 nodos reales del grafo: su nombre en el backend, cómo se
  * llaman en pantalla y qué hacen, en lenguaje llano.
  *
  * Acá no hay estado. El avance de una ejecución lo lleva
@@ -29,6 +29,7 @@ export type NombreNodo =
   | 'agente_ingeniero_mitigacion'
   | 'tool_validar_comandos'
   | 'agente_auditor_final'
+  | 'tool_corregir_diagnostico'
 
 export type Nodo = {
   nombre: NombreNodo
@@ -88,6 +89,13 @@ export const NODOS: Nodo[] = [
     nombre: 'agente_auditor_final',
     titulo: 'Auditoría final',
     descripcion:
-      'Revisando todo el análisis para emitir el veredicto final...',
+      'Evaluando uno por uno los grupos de eventos poco frecuentes y revisando todo el análisis para emitir el veredicto final...',
+  },
+  {
+    nombre: 'tool_corregir_diagnostico',
+    titulo: 'Corrección del diagnóstico',
+    descripcion:
+      'El auditor cambió el veredicto: corrigiendo el diagnóstico y rediseñando la mitigación...',
+    opcional: true,
   },
 ]

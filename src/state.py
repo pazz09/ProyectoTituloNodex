@@ -47,6 +47,27 @@ class LogGuardState(TypedDict):
     # Catálogo acotado de registros observados para D-11, sin etiquetas/raw.
     evidencia_logs: list
     evidencia_logs_omitidos: int
+    # --- NODEX final, Fase A (nov-2026) ---
+    grupos_evidencia: list           # M6: grupos determinísticos G01.. con sus uids
+    contenido_lote: dict             # M1: líneas (texto) o flujos minoritarios (red) para el triage
+    veredicto_preliminar: str        # M8: incidente_seguridad / anomalia_operativa / normal (triage)
+    justificacion_veredicto_preliminar: str
+    invalid_evidence_group_count: int  # M6: grupos citados que no existen
+    comandos_rechazados: Annotated[list, acumular]  # M7: comandos rechazados por el validador, con motivo
+    # --- NODEX final, Fase B (nov-2026) ---
+    casos_historicos: list           # B4: k casos históricos más parecidos (pipeline)
+    historico_consulta: dict         # B4: representación consultada y patrones excluidos por solapamiento
+    veredicto_consolidado: str       # veredicto del triage (o el corregido por el auditor, B2)
+    consulta_mitre: str              # B3: texto de la hipótesis usado para consultar técnicas
+    rag_omitido: str                 # B3: motivo si no se consultaron técnicas (sin hipótesis)
+    diagnostico_inicial: str         # B2: diagnóstico antes de la corrección del auditor
+    diagnostico_corregido: str       # B2: diagnóstico tras la corrección (evaluación del auditor)
+    correcciones_auditor: int        # B2: correcciones aplicadas tras el auditor
+    historial_correcciones: Annotated[list, acumular]  # B2: clase anterior y nueva por corrección
+    # --- NODEX final, Fase B.1 (nov-2026) ---
+    memoria_grupos: dict             # B.1-2: por grupo con señal, el grupo malicioso y el benigno más parecidos
+    memoria_grupos_consulta: dict    # B.1-2: memoria usada, grupos excluidos por solapamiento
+    evaluacion_grupos: list          # AUDITOR_REFORZADO: el auditor evalúa cada grupo con señal
     eventos_reconstruidos: list[EventoReconstruido]
     secuencia_temporal: list[str]
     tecnicas_atribuidas: list[TecnicaAtribuida]

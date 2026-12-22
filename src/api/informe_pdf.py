@@ -410,6 +410,25 @@ def generar_informe_pdf(corrida: dict, comprimir: bool = True) -> bytes:
     else:
         _parrafo(pdf, corrida.get("diagnostico") or
                  "El sistema no registró un diagnóstico para esta ejecución.")
+        # NODEX final, Fase B (B2): si el auditor corrigió el veredicto, el diagnóstico de
+        # arriba es el vigente y el original queda como antecedente, con la corrección.
+        if reporte.get("diagnostico_inicial"):
+            _subtitulo(pdf, "Diagnóstico inicial (corregido por el auditor)")
+            cambios = "; ".join(f"{c.get('clase_anterior')} -> {c.get('clase_nueva')}"
+                                for c in reporte.get("historial_correcciones") or [])
+            if cambios:
+                _parrafo(pdf, f"El auditor cambió el veredicto ({cambios}) y la mitigación se rediseñó "
+                              "sobre el diagnóstico corregido.", gris=True)
+            _parrafo(pdf, reporte["diagnostico_inicial"], gris=True)
+        # Auditor reforzado: grupos con señal que calzan con un patrón de la lista MITRE.
+        calces = [e for e in reporte.get("evaluacion_grupos") or []
+                  if e.get("patron_lista") not in (None, "ninguno", "no_indicado", "fuera_de_lista")]
+        if calces:
+            _subtitulo(pdf, "Grupos de eventos que calzan con un patrón de ataque")
+            for e in calces:
+                _parrafo(pdf, f"{e.get('group_id')} (patrón {e.get('patron_lista')}): "
+                              f"{e.get('explicacion_maliciosa') or ''} "
+                              f"Explicación benigna considerada: {e.get('explicacion_benigna') or ''}")
 
     _subtitulo(pdf, "Veredicto")
     confianza = corrida.get("confianza")

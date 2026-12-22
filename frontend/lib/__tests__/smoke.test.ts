@@ -17,10 +17,11 @@ describe('cn', () => {
 })
 
 describe('NODOS', () => {
-  it('tiene exactamente los 8 nodos del grafo del backend', () => {
+  it('tiene exactamente los 9 nodos del grafo del backend', () => {
     // Si esto falla, el catálogo del frontend quedó desincronizado del
-    // grafo real (src/graph/build_graph.py) -- 5 agentes LLM + 3 tools.
-    expect(NODOS).toHaveLength(8)
+    // grafo real (src/graph/build_graph.py). NODEX final: 5 agentes LLM
+    // + 4 tools (se suma la corrección del diagnóstico).
+    expect(NODOS).toHaveLength(9)
     expect(NODOS.map((n) => n.nombre)).toEqual([
       'agente_planificador',
       'agente_analista_triage',
@@ -30,6 +31,7 @@ describe('NODOS', () => {
       'agente_ingeniero_mitigacion',
       'tool_validar_comandos',
       'agente_auditor_final',
+      'tool_corregir_diagnostico',
     ])
   })
 

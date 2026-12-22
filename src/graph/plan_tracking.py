@@ -36,6 +36,8 @@ NODO_A_ACCION = {
     "tool_validar_comandos": None,
     "agente_auditor_final": None,
     "agente_planificador": None,
+    # NODEX final, Fase B: mecanismo interno (no es un paso planificable).
+    "tool_corregir_diagnostico": None,
 }
 
 
@@ -56,6 +58,12 @@ def _resumen(nodo: str, delta: dict) -> str | None:
         if delta.get("diagnostico"):
             return "diagnóstico producido"
         return "solicitó contexto histórico (RAG)"
+    if nodo == "tool_consultar_rag" and delta.get("rag_omitido"):
+        return f"técnicas MITRE no consultadas ({delta['rag_omitido']})"
+    if nodo == "tool_corregir_diagnostico":
+        return (f"corrección {delta.get('correcciones_auditor')}: veredicto "
+                f"{(delta.get('historial_correcciones') or [{}])[0].get('clase_anterior')} -> "
+                f"{delta.get('veredicto_consolidado')}")
     if nodo == "tool_consultar_rag":
         return (f"{len(delta.get('contexto_rag') or [])} patrones, "
                 f"{len(delta.get('tecnicas_mitre') or [])} técnicas MITRE")
@@ -104,13 +112,23 @@ def actualizar_plan(state: dict, nodo: str, delta: dict) -> dict:
             marcado = _marcar("triage", "ejecutado")
             step_id = marcado if marcado is not None else step_id
             paso_actual = step_id if step_id is not None else paso_actual
-            if delta.get("necesita_rag") is False:
+            from src.config import RAG_POR_HIPOTESIS
+            # Con el RAG por hipótesis (Fase B) el RAG lo decide su propio nodo,
+            # después del triage: el triage ya no lo omite.
+            if delta.get("necesita_rag") is False and not RAG_POR_HIPOTESIS:
                 _marcar("rag", "omitido",
                         motivo="el triage determinó que no hacía falta contexto histórico")
         else:
             pendiente = _paso_pendiente(plan, "triage")
             step_id = pendiente["id"] if pendiente else None
             paso_actual = step_id if step_id is not None else paso_actual
+
+    elif nodo == "tool_consultar_rag" and delta.get("rag_omitido"):
+        # Fase B: sin hipótesis de seguridad no se consultan técnicas MITRE.
+        accion_evento = "rag"
+        estado_evento = "omitido"
+        step_id = _marcar("rag", "omitido", motivo=delta["rag_omitido"])
+        paso_actual = step_id if step_id is not None else paso_actual
 
     elif nodo == "tool_consultar_rag":
         accion_evento = "rag"

@@ -99,6 +99,20 @@ export type ReporteFinal = {
     similitud: number | null
   }[]
   n_precedentes?: number
+  /** NODEX final, Fase B: diagnóstico anterior a la corrección del auditor (B2). */
+  diagnostico_inicial?: string
+  correcciones_auditor?: number
+  historial_correcciones?: { correccion: number; clase_anterior: string | null; clase_nueva: string | null }[]
+  /** Auditor reforzado: evaluación de cada grupo con señal antes del veredicto. */
+  evaluacion_grupos?: {
+    group_id: string
+    explicacion_benigna?: string
+    explicacion_maliciosa?: string
+    /** Patrón de la lista de verificación MITRE que calza, o `ninguno`. */
+    patron_lista?: string
+  }[]
+  veredicto_consolidado?: string | null
+  classification_detallada?: string | null
 }
 
 /** Fila del historial: el shape que consume la vista de informe. */
@@ -131,6 +145,14 @@ export type EventoSse =
   | { tipo: 'nodo'; nombre: string; detalle: Record<string, unknown> }
   | { tipo: 'error'; mensaje: string }
   | { tipo: 'final'; reporte: ReporteFinal }
+  | {
+      tipo: 'registro_manual'
+      registrado: boolean
+      motivo: string
+      case_id?: string
+      repeticion?: number
+      config_version?: string
+    }
 
 async function detalleDelError(r: Response, porDefecto: string) {
   try {

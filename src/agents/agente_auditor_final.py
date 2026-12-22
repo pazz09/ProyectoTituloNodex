@@ -63,7 +63,18 @@ una replanificación se disparó por el LLM, por la verificación
 determinística, o por ambas -- información que `hay_incidente`/`hay_anomalia`
 ya demostraron que vale la pena mantener separada en vez de colapsarla en
 un único booleano.
+
+`evaluacion_grupos` (auditor reforzado, interruptor `AUDITOR_REFORZADO`,
+configuración final de NODEX): el auditor recibe en un bloque destacado los
+grupos con señal del lote con todas sus filas, su motivo factual y sus
+referentes de la memoria de grupos, más el comportamiento dominante
+(`src/tools/grupos_con_senal.py`), la lista de verificación de patrones MITRE, y
+debe evaluar cada grupo (explicación benigna, explicación maliciosa, patrón de
+la lista) ANTES de emitir el veredicto. Reemplaza al agente cazador de las Fases
+B y B.1 (docs/experimentacion/bitacora_desarrollo_nodex_final.md).
 """
+
+import json
 
 from src.llm import llm_json
 from src.output_contract import PROMPT_D11, contexto_d11, normalizar_d11
@@ -100,6 +111,34 @@ def agente_auditor_final(state: LogGuardState) -> dict:
         '"hay_incidente": true/false, "evaluacion": "...", '
         '"cobertura_auditor": true/false, "motivo_cobertura": "..."}'
     )
+    from src.config import AUDITOR_REFORZADO, HISTORICO_ACTIVO, RAG_POR_HIPOTESIS
+    from src.tools.grupos_con_senal import (CAMPO_EVALUACION_GRUPOS, avisos_evaluacion_grupos, bloque_grupos,
+                                            grupos_con_senal, instruccion_evaluacion_grupos,
+                                            normalizar_evaluacion_grupos)
+    from src.tools.memoria_historica import CRITERIO_ORGANIZACION, contexto_historico
+    if HISTORICO_ACTIVO:
+        # B4 (NODEX final): la definición anterior de hay_anomalia contaba como
+        # anomalía cualquier falla de hardware o infraestructura, lo que
+        # contradice el criterio de la organización. Se reemplaza por las
+        # definiciones generales compartidas.
+        sys_instruction = sys_instruction.replace(
+            "(1) hay_anomalia: ¿el sistema se está comportando de forma anómala o "
+            "irregular, sea o no un problema de seguridad? (p. ej. una falla de "
+            "hardware, un error de infraestructura o un fallo de replicación "
+            "también cuentan como anomalía, aunque no sean un ataque). ",
+            "(1) hay_anomalia: ¿hay una anomalía operativa o un incidente de seguridad según "
+            "las definiciones de abajo? ")
+        sys_instruction += " " + CRITERIO_ORGANIZACION
+    grupos_senal = grupos_con_senal(state) if AUDITOR_REFORZADO else []
+    if grupos_senal:
+        # Auditor reforzado: evaluación de grupos ANTES del veredicto, primer campo del JSON.
+        sys_instruction = sys_instruction.replace(
+            "Responde SOLO en JSON: {", "Responde SOLO en JSON: {" + CAMPO_EVALUACION_GRUPOS, 1)
+        sys_instruction += instruccion_evaluacion_grupos()
+    if RAG_POR_HIPOTESIS:
+        sys_instruction += (" Recibes el veredicto consolidado del triage"
+                            + (" (los grupos con señal los evalúas tú)" if grupos_senal else "")
+                            + ". Tú decides el veredicto final.")
     sys_instruction += PROMPT_D11
     # La calidad de la evidencia depende de cuánto del lote se entendió: un
     # diagnóstico sobre un lote con 30 % de cobertura no merece la misma
@@ -116,11 +155,19 @@ def agente_auditor_final(state: LogGuardState) -> dict:
         f"CONTEXTO RAG: {'Sí' if state.get('contexto_rag') else 'No'}"
         + (f"\n\n{contexto_pre}" if contexto_pre else "")
     )
+    if RAG_POR_HIPOTESIS:
+        user_content += f"\nVEREDICTO CONSOLIDADO: {state.get('veredicto_consolidado') or 'sin veredicto'}"
+    historicos = contexto_historico(state.get("casos_historicos"))
+    if historicos:
+        user_content += "\n" + historicos
+    if grupos_senal:
+        user_content += bloque_grupos(state, grupos_senal)
 
     user_content += contexto_d11(state)
     respuesta = llm_json(user_content, system=sys_instruction)
-    d11 = normalizar_d11(respuesta, state.get("evidencia_logs"))
+    d11 = normalizar_d11(respuesta, state.get("evidencia_logs"), state.get("grupos_evidencia"))
     d11["invalid_evidence_uid_count"] += state.get("invalid_evidence_uid_count", 0) or 0
+    d11["invalid_evidence_group_count"] += state.get("invalid_evidence_group_count", 0) or 0
     d11["d11_warnings"] = list(state.get("d11_warnings") or []) + d11["d11_warnings"]
     if not isinstance(respuesta, dict):
         respuesta = {}
@@ -171,6 +218,12 @@ def agente_auditor_final(state: LogGuardState) -> dict:
     motivo_llm = respuesta.get("motivo_cobertura") if not cobertura_auditor else None
     motivo_replanificacion = " | ".join(filter(None, [motivo_llm, *notas_deterministicas]))
 
+    evaluacion_grupos = []
+    if grupos_senal:
+        evaluacion_grupos = normalizar_evaluacion_grupos(respuesta.get("evaluacion_grupos"),
+                                                         {g["group_id"] for g in grupos_senal})
+        d11["d11_warnings"] = d11["d11_warnings"] + avisos_evaluacion_grupos(grupos_senal, evaluacion_grupos)
+
     print(f"   → Confianza final: {confianza:.2f} | hay_anomalia={hay_anomalia} | "
           f"hay_incidente={hay_incidente} | cobertura_suficiente={cobertura_suficiente} | {evaluacion}")
     return {
@@ -183,4 +236,9 @@ def agente_auditor_final(state: LogGuardState) -> dict:
         "cobertura_suficiente": cobertura_suficiente,
         "motivo_replanificacion": motivo_replanificacion,
         "requiere_replanificacion": not cobertura_suficiente,
+        "evaluacion_grupos": evaluacion_grupos,
     }
+
+
+# Re-exportado: la normalización vive en `src/tools/grupos_con_senal.py` (compartida con el agente único).
+from src.tools.grupos_con_senal import normalizar_evaluacion_grupos  # noqa: E402,F401

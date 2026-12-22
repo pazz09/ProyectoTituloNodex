@@ -17,7 +17,24 @@ cuota ni tiempo real de espera.
 import ssl
 from types import SimpleNamespace
 
+import pytest
+
 import src.llm as llm_mod
+
+
+@pytest.fixture(autouse=True)
+def _modelos_distintos(monkeypatch):
+    """Las pruebas del respaldo distinguen el modelo principal del de respaldo por su nombre.
+
+    Con un `.env` que fija los dos al mismo modelo (la configuración de evaluación usa
+    `gemini-3.8-flash` en ambos), el simulador no podía distinguirlos y 4 pruebas fallaban
+    sin que el código tuviera un defecto. Se fijan nombres distintos para que las pruebas
+    no dependan del `.env` (NODEX final, Fase A). Solo se cambia el de respaldo: el
+    principal es también el valor por omisión de `_generate_con_backoff`, fijado al
+    definir la función, y una prueba lo verifica.
+    """
+    if llm_mod.LLM_MODEL_FALLBACK == llm_mod.LLM_MODEL_PRIMARY:
+        monkeypatch.setattr(llm_mod, "LLM_MODEL_FALLBACK", llm_mod.LLM_MODEL_PRIMARY + "-respaldo-de-prueba")
 
 
 def _respuesta_llm(texto: str):
@@ -372,3 +389,308 @@ def test_fallback_tambien_falla_propaga_su_propio_error(monkeypatch):
         assert False, "debía relanzar el error del respaldo"
     except _ErrorFalso as e:
         assert e is ERR_503
+
+
+# --- Versión devuelta y tokens de razonamiento (instrumentación de src/llm.py) ---
+#
+# `src/telemetry.py` (de Felipe) no se toca: `iniciar_llamada` devuelve el mismo
+# diccionario que luego se copia a `llm_calls`, así que `llm.py` le agrega
+# `model_version` y `reasoning_tokens`. Regla que fijan estas pruebas: lo que el
+# proveedor no informa queda en `None`, nunca en 0.
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+from src.telemetry import medir_ejecucion, resumen_telemetria
+
+RAIZ = Path(__file__).resolve().parent.parent
+
+
+def _respuesta(version=None, razonamiento=None, texto='{"ok": true}'):
+    uso = SimpleNamespace(
+        prompt_token_count=10, candidates_token_count=5, total_token_count=20,
+        thoughts_token_count=razonamiento,
+    )
+    return SimpleNamespace(text=texto, usage_metadata=uso, model_version=version)
+
+
+def _llamadas_registradas(monkeypatch, respuesta):
+    monkeypatch.setattr(
+        llm_mod.client.models, "generate_content", lambda **k: respuesta)
+    with medir_ejecucion():
+        llm_mod._generate_con_backoff("x", None)
+        return resumen_telemetria({})["llm_calls"]
+
+
+def test_registra_la_version_devuelta_y_los_tokens_de_razonamiento(monkeypatch):
+    llamadas = _llamadas_registradas(
+        monkeypatch, _respuesta(version="modelo-x-001", razonamiento=7))
+    assert len(llamadas) == 1
+    assert llamadas[0]["model_version"] == "modelo-x-001"
+    assert llamadas[0]["reasoning_tokens"] == 7
+    # el nombre PEDIDO sigue siendo otro campo y no se pisa con la versión
+    assert llamadas[0]["model"] == llm_mod.LLM_MODEL_PRIMARY
+    # y los campos de siempre no se alteran
+    assert (llamadas[0]["input_tokens"], llamadas[0]["output_tokens"],
+            llamadas[0]["total_tokens"]) == (10, 5, 20)
+
+
+def test_lo_que_el_proveedor_no_informa_queda_en_none_y_no_en_cero(monkeypatch):
+    llamadas = _llamadas_registradas(
+        monkeypatch, _respuesta(version=None, razonamiento=None))
+    assert llamadas[0]["model_version"] is None
+    assert llamadas[0]["reasoning_tokens"] is None
+
+
+def test_un_cero_informado_por_el_proveedor_si_es_un_cero(monkeypatch):
+    """Cero informado ("pensó 0 tokens") es un dato; ausente es otra cosa."""
+    llamadas = _llamadas_registradas(
+        monkeypatch, _respuesta(version="v", razonamiento=0))
+    assert llamadas[0]["reasoning_tokens"] == 0
+
+
+def test_valores_invalidos_no_se_aceptan(monkeypatch):
+    for razonamiento in (True, -3, "7", 2.5, SimpleNamespace()):
+        llamadas = _llamadas_registradas(
+            monkeypatch, _respuesta(version="v", razonamiento=razonamiento))
+        assert llamadas[0]["reasoning_tokens"] is None, razonamiento
+    for version in ("", "   ", 5, SimpleNamespace()):
+        llamadas = _llamadas_registradas(
+            monkeypatch, _respuesta(version=version, razonamiento=1))
+        assert llamadas[0]["model_version"] is None, version
+
+
+def test_una_respuesta_sin_metadatos_de_uso_deja_todo_en_none(monkeypatch):
+    sin_uso = SimpleNamespace(text="{}", usage_metadata=None)  # ni model_version
+    llamadas = _llamadas_registradas(monkeypatch, sin_uso)
+    assert llamadas[0]["model_version"] is None
+    assert llamadas[0]["reasoning_tokens"] is None
+
+
+def test_una_llamada_fallida_queda_con_los_campos_en_none(monkeypatch):
+    def falla(**k):
+        raise ERR_CUOTA_DIARIA
+
+    monkeypatch.setattr(llm_mod.client.models, "generate_content", falla)
+    with medir_ejecucion():
+        try:
+            llm_mod._generate_con_backoff("x", None)
+        except Exception:
+            pass
+        llamadas = resumen_telemetria({})["llm_calls"]
+    assert len(llamadas) == 1
+    assert llamadas[0]["model_version"] is None
+    assert llamadas[0]["reasoning_tokens"] is None
+
+
+def test_sin_medicion_activa_no_falla_ni_registra(monkeypatch):
+    monkeypatch.setattr(
+        llm_mod.client.models, "generate_content", lambda **k: _respuesta("v", 1))
+    assert llm_mod._generate_con_backoff("x", None).model_version == "v"
+
+
+# --- Opt-in "sin respaldo" (LLM_SIN_RESPALDO) ---
+
+def test_con_sin_respaldo_el_error_del_principal_se_relanza(monkeypatch):
+    modelos = []
+
+    def fake(model=None, contents=None, config=None):
+        modelos.append(model)
+        raise ERR_CUOTA_DIARIA
+
+    monkeypatch.setattr(llm_mod, "LLM_SIN_RESPALDO", True)
+    monkeypatch.setattr(llm_mod.client.models, "generate_content", fake)
+    monkeypatch.setattr(llm_mod.time, "sleep", lambda s: None)
+    try:
+        llm_mod._generate_con_fallback("x", None)
+    except Exception as e:
+        assert e is ERR_CUOTA_DIARIA
+    else:
+        raise AssertionError("debía relanzar el error del principal")
+    assert modelos == [llm_mod.LLM_MODEL_PRIMARY]  # el respaldo NUNCA se llamó
+
+
+def test_con_sin_respaldo_siguen_los_reintentos_con_espera_sobre_el_mismo_modelo(
+        monkeypatch):
+    """Solo se apaga el CAMBIO DE MODELO, no los reintentos."""
+    modelos, esperas = [], []
+
+    def fake(model=None, contents=None, config=None):
+        modelos.append(model)
+        if len(modelos) < 3:
+            raise ERR_503
+        return "ok"
+
+    monkeypatch.setattr(llm_mod, "LLM_SIN_RESPALDO", True)
+    monkeypatch.setattr(llm_mod.client.models, "generate_content", fake)
+    monkeypatch.setattr(llm_mod.time, "sleep", lambda s: esperas.append(s))
+    assert llm_mod._generate_con_fallback("x", None, jitter=0.0) == "ok"
+    assert modelos == [llm_mod.LLM_MODEL_PRIMARY] * 3
+    assert len(esperas) == 2  # esperó antes de cada reintento
+
+
+def test_con_sin_respaldo_agotar_los_reintentos_tampoco_cambia_de_modelo(monkeypatch):
+    modelos = []
+
+    def fake(model=None, contents=None, config=None):
+        modelos.append(model)
+        raise ERR_503
+
+    monkeypatch.setattr(llm_mod, "LLM_SIN_RESPALDO", True)
+    monkeypatch.setattr(llm_mod.client.models, "generate_content", fake)
+    monkeypatch.setattr(llm_mod.time, "sleep", lambda s: None)
+    try:
+        llm_mod._generate_con_fallback("x", None, max_reintentos=2, jitter=0.0)
+    except Exception:
+        pass
+    assert modelos == [llm_mod.LLM_MODEL_PRIMARY] * 3  # 1 inicial + 2 reintentos
+
+
+def _valor_de_la_bandera(**entorno_extra):
+    entorno = {k: v for k, v in os.environ.items() if k != "LLM_SIN_RESPALDO"}
+    entorno.update(entorno_extra)
+    salida = subprocess.run(
+        [sys.executable, "-c", "import src.config as c; print(c.LLM_SIN_RESPALDO)"],
+        cwd=RAIZ, env=entorno, capture_output=True, text=True, timeout=120)
+    return salida.stdout.strip().splitlines()[-1], salida.stderr
+
+
+def test_por_omision_el_respaldo_sigue_activo(monkeypatch):
+    """Sin la variable de entorno, el comportamiento NO cambia."""
+    valor, error = _valor_de_la_bandera()
+    assert valor == "False", error
+
+    modelos = []
+
+    def fake(model=None, contents=None, config=None):
+        modelos.append(model)
+        if model == llm_mod.LLM_MODEL_PRIMARY:
+            raise ERR_CUOTA_DIARIA
+        return "ok_respaldo"
+
+    monkeypatch.setattr(llm_mod, "LLM_SIN_RESPALDO", False)
+    monkeypatch.setattr(llm_mod.client.models, "generate_content", fake)
+    monkeypatch.setattr(llm_mod.time, "sleep", lambda s: None)
+    assert llm_mod._generate_con_fallback("x", None) == "ok_respaldo"
+    assert modelos == [llm_mod.LLM_MODEL_PRIMARY, llm_mod.LLM_MODEL_FALLBACK]
+
+
+def test_la_variable_de_entorno_activa_el_modo_sin_respaldo():
+    valor, error = _valor_de_la_bandera(LLM_SIN_RESPALDO="true")
+    assert valor == "True", error
+
+
+def test_la_bandera_entra_en_la_configuracion_congelada():
+    from src.experimentation.runtime.configuracion import PARAMETROS_CONGELADOS
+    assert "LLM_SIN_RESPALDO" in PARAMETROS_CONGELADOS
+
+
+# --- Duración por llamada y tipo de error ------------------------------------------------
+#
+# Con la corrida 4 de la comparación de modelos (97 min, una llamada fallida) no se pudo
+# decir cuánto tardó cada llamada: la telemetría no lo guardaba. Ahora cada llamada
+# registra `duration_s` (solo la llamada a la API, SIN las esperas de reintento) y, si
+# falló, `error` (clase y código HTTP, sin el mensaje).
+
+class _Reloj:
+    """Reloj controlado: cada lectura devuelve el siguiente valor."""
+
+    def __init__(self, *lecturas):
+        self._lecturas = list(lecturas)
+
+    def __call__(self):
+        return self._lecturas.pop(0)
+
+
+def _con_reloj(monkeypatch, *lecturas):
+    reloj = _Reloj(*lecturas)
+    monkeypatch.setattr(llm_mod.time, "monotonic", reloj)
+    return reloj
+
+
+def test_registra_cuanto_tardo_una_llamada_exitosa(monkeypatch):
+    _con_reloj(monkeypatch, 10.0, 12.5)
+    llamadas = _llamadas_registradas(monkeypatch, _respuesta(version="v", razonamiento=1))
+    assert llamadas[0]["duration_s"] == 2.5
+    assert llamadas[0]["error"] is None
+
+
+class _ErrorHttp(Exception):
+    def __init__(self, code):
+        super().__init__("mensaje largo que no debe guardarse")
+        self.code = code
+
+
+def test_una_llamada_fallida_registra_su_duracion_y_el_tipo_de_error_sin_el_mensaje(monkeypatch):
+    _con_reloj(monkeypatch, 0.0, 7.0)
+
+    def falla(**k):
+        raise _ErrorHttp(503)
+
+    monkeypatch.setattr(llm_mod.client.models, "generate_content", falla)
+    with medir_ejecucion():
+        try:
+            llm_mod._generate_con_backoff("x", None, max_reintentos=0)
+        except Exception:
+            pass
+        llamadas = resumen_telemetria({})["llm_calls"]
+    assert llamadas[0]["duration_s"] == 7.0
+    assert llamadas[0]["error"] == "_ErrorHttp(503)"
+    assert "mensaje" not in json.dumps(llamadas)
+
+
+def test_la_duracion_de_una_llamada_fallida_no_incluye_la_espera_del_reintento(monkeypatch):
+    """La espera entre intentos ocurre fuera de la llamada: no cuenta como duración."""
+    # intento 1: 0 -> 5 (falla); espera (parchada); intento 2: 100 -> 103 (exito)
+    _con_reloj(monkeypatch, 0.0, 5.0, 100.0, 103.0)
+    intentos = []
+
+    def fake(**k):
+        intentos.append(1)
+        if len(intentos) == 1:
+            raise ERR_503
+        return _respuesta(version="v", razonamiento=1)
+
+    monkeypatch.setattr(llm_mod.client.models, "generate_content", fake)
+    monkeypatch.setattr(llm_mod.time, "sleep", lambda s: None)
+    with medir_ejecucion():
+        llm_mod._generate_con_backoff("x", None, jitter=0.0)
+        llamadas = resumen_telemetria({})["llm_calls"]
+    assert [c["duration_s"] for c in llamadas] == [5.0, 3.0]
+    assert llamadas[0]["error"] is not None and llamadas[1]["error"] is None
+
+
+def test_sin_medicion_activa_la_duracion_no_falla(monkeypatch):
+    monkeypatch.setattr(
+        llm_mod.client.models, "generate_content", lambda **k: _respuesta("v", 1))
+    assert llm_mod._generate_con_backoff("x", None).model_version == "v"
+
+
+def test_los_campos_nuevos_arrancan_en_none_y_no_en_cero():
+    llamada = {}
+    llm_mod._preparar_campos_extra(llamada)
+    assert llamada["duration_s"] is None and llamada["error"] is None
+
+
+def test_un_error_posterior_a_la_respuesta_igual_queda_registrado(monkeypatch):
+    """Si algo falla después de que la API respondió (p. ej. al leer el consumo), la
+    duración ya registrada se conserva y el error también se anota."""
+    _con_reloj(monkeypatch, 0.0, 2.0, 99.0)
+    monkeypatch.setattr(
+        llm_mod.client.models, "generate_content", lambda **k: _respuesta("v", 1))
+
+    def revienta(llamada, respuesta):
+        raise KeyError("x")
+
+    monkeypatch.setattr(llm_mod, "registrar_consumo", revienta)
+    with medir_ejecucion():
+        try:
+            llm_mod._generate_con_backoff("x", None, max_reintentos=0)
+        except Exception:
+            pass
+        llamada = resumen_telemetria({})["llm_calls"][0]
+    assert llamada["duration_s"] == 2.0           # la de la API, no la del fallo posterior
+    assert llamada["error"] == "KeyError"

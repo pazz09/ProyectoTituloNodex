@@ -47,9 +47,19 @@ NVD_API_KEY = os.environ.get("NVD_API_KEY")  # opcional: rate limit bajo si falt
 # un error reconocido (cuota o transitorio -- ver `_generate_con_fallback`
 # en `src/llm.py`), reintenta automáticamente con LLM_MODEL_FALLBACK antes
 # de darse por vencido. Ver README, sección "Modelo LLM en la práctica".
-LLM_MODEL_PRIMARY = os.environ.get("LLM_MODEL_PRIMARY", "gemini-3.1-pro-preview")
+#
+# CAMBIO (12-nov-2026, NODEX final): el principal por omisión pasa a
+# gemini-3.8-flash, el modelo con que se evaluó la configuración final, para
+# que el sistema entregado se comporte como el evaluado. El respaldo
+# (gemini-3.6-flash), LLM_SIN_RESPALDO=false, REPUTACION_SIN_ENRIQUECIMIENTO=false
+# y CHROMA_PATH=./data/chroma siguen siendo los de la aplicación normal; en la
+# evaluación los reemplaza la configuración congelada
+# (docs/arquitectura_nodex_final.md, "Configuración de aplicación y de evaluación").
+LLM_MODEL_PRIMARY = os.environ.get("LLM_MODEL_PRIMARY", "gemini-3.8-flash")
 LLM_MODEL_FALLBACK = os.environ.get("LLM_MODEL_FALLBACK", "gemini-3.6-flash")
 TEMPERATURE = float(os.environ.get("TEMPERATURE", "0"))
+# LLM_SIN_RESPALDO (opt-in) apaga el cambio al modelo de respaldo; se define
+# más abajo, junto a los demás helpers de variables de entorno.
 
 # --- Reintentos ante errores transitorios de la API (ver src/llm.py) ---
 # Calibrado para cuenta CON CRÉDITOS (1-sep-2026): sin los límites del tier
@@ -258,6 +268,23 @@ def _env_bool(nombre: str, default: bool) -> bool:
     )
 
 
+# Respaldo de modelo apagado (opt-in). Por omisión es False: el comportamiento
+# del sistema no cambia. Con True, `_generate_con_fallback` (src/llm.py) NO
+# pasa a `LLM_MODEL_FALLBACK` cuando el principal agota sus reintentos: el
+# error se relanza. Solo apaga el CAMBIO DE MODELO; los reintentos con espera
+# sobre el mismo modelo (503, 429 por minuto) siguen igual.
+# Sirve para una campaña donde todas las corridas deben ser del mismo modelo
+# (p. ej. la comparación con `gemini_externo`, que nunca tiene respaldo).
+LLM_SIN_RESPALDO = _env_bool("LLM_SIN_RESPALDO", False)
+
+# Modo «sin reputación externa» (opt-in, apagado por omisión: producción no cambia). Con True,
+# `check_ip_reputation` (src/tools/reputation.py) NO consulta AbuseIPDB ni usa su heurística local:
+# ninguna IP recibe puntaje y su categoría es «desconocido», igual para toda IP. Sirve para una campaña
+# en que la reputación no debe formar parte de la medición (la heurística local es una función de la
+# forma de la dirección, no reputación real).
+REPUTACION_SIN_ENRIQUECIMIENTO = _env_bool("REPUTACION_SIN_ENRIQUECIMIENTO", False)
+
+
 # Modos de detección de formato (§9 del plan):
 #   batch   -- un decoder dominante para todo el lote (comportamiento v1)
 #   chunked -- un decoder por bloque de LOG_DETECTION_CHUNK_SIZE registros
@@ -316,7 +343,20 @@ LOG_NORMALIZATION_SCHEMA_VERSION = os.environ.get("LOG_NORMALIZATION_SCHEMA_VERS
 # conteos y distribuciones siguen calculándose sobre el lote completo, y lo
 # que se recorta queda declarado en `cronologia_omitidos`. Con 40 entradas
 # el JSON del historial y la sección del PDF se mantienen legibles.
-CRONOLOGIA_MAX_EVENTOS = _env_int("CRONOLOGIA_MAX_EVENTOS", 40)
+# Subido de 40 a 300 el 7-oct-2026 (AJUSTES_FASE_D_NODEX.md §1).
+#
+# Con 40, la evidencia citable eran los primeros 40 registros del lote.
+# Medido sobre los 104 casos de UWF (300 registros cada uno, con el
+# incidente insertado en el 70% central): en 52 de 52 casos positivos
+# NINGUN evento del incidente caia dentro de esos 40. El primero
+# aparecia en la posicion 49 como minimo, mediana 139. D2 y D3 eran
+# estructuralmente imposibles y D1 quedaba degradado, no por el
+# sistema sino por una restriccion de posicion.
+#
+# La decision prioriza mantener la dificultad original del escenario,
+# aun a costa de mas tokens de entrada (~18.000 por llamada en un caso
+# de UWF, estimados por conteo de caracteres).
+CRONOLOGIA_MAX_EVENTOS = _env_int("CRONOLOGIA_MAX_EVENTOS", 300)
 
 LOG_MAX_FILE_BYTES = _env_int("LOG_MAX_FILE_BYTES", 52428800)   # 50 MiB
 LOG_MAX_EVENTS = _env_int("LOG_MAX_EVENTS", 100000)
@@ -405,6 +445,167 @@ def config_preprocesamiento_efectiva() -> dict:
         "LOG_MAX_EVENTS": LOG_MAX_EVENTS,
     }
     return {k: valores[k] for k in sorted(valores)}
+
+
+# =============================================================================
+# NODEX final, Fase A (nov-2026): contexto, perfil, evidencia por grupos,
+# mitigación con límites y veredicto preliminar. Cada mejora tiene su
+# interruptor para que pueda identificarse y, si hiciera falta, aislarse.
+# Los valores por omisión son los del sistema final. Los umbrales son
+# genéricos (no se ajustaron a casos concretos) y su justificación está junto
+# a cada uno. Ver docs/experimentacion/nodex_final_fase_a.md.
+# =============================================================================
+
+# --- M1: contexto real del log ----------------------------------------------
+# El triage recibe el contenido del lote, no una muestra por decoder.
+CONTEXTO_LOTE_COMPLETO = _env_bool("CONTEXTO_LOTE_COMPLETO", True)
+# Tope de líneas y caracteres del bloque de contenido. 200 líneas cubren
+# holgadamente un lote de texto típico (los casos BGL tienen 20) y 20 000
+# caracteres (~6 000 tokens en texto de log) acotan el costo de un archivo
+# grande. Si se recorta, el prompt lo dice explícitamente.
+TRIAGE_MAX_LINEAS = _env_int("TRIAGE_MAX_LINEAS", 200)
+TRIAGE_MAX_CHARS = _env_int("TRIAGE_MAX_CHARS", 20000)
+# El catálogo de evidencia incluye el mensaje en logs de texto y los campos de
+# red que faltaban (bytes, duración, historia de conexión).
+EVIDENCIA_CONTEXTO_EXTENDIDO = _env_bool("EVIDENCIA_CONTEXTO_EXTENDIDO", True)
+# 300 caracteres conservan un mensaje de log completo en la gran mayoría de los
+# formatos (una línea de syslog o BGL tiene 80-200) sin que una línea anómala
+# muy larga domine el catálogo.
+EVIDENCIA_MAX_CHARS_MENSAJE = _env_int("EVIDENCIA_MAX_CHARS_MENSAJE", 300)
+
+# --- M2: perfil determinístico del lote ------------------------------------
+PERFIL_LOTE_ACTIVO = _env_bool("PERFIL_LOTE_ACTIVO", True)
+# Barrido de puertos: un origen con al menos 15 puertos de destino distintos
+# hacia UN mismo destino. Un cliente legítimo usa pocos servicios por servidor
+# (web, DNS, correo, administración: típicamente menos de 10); 15 deja margen
+# sobre ese uso y queda muy por debajo de un escaneo (cientos o miles).
+PERFIL_MIN_PUERTOS_BARRIDO = _env_int("PERFIL_MIN_PUERTOS_BARRIDO", 15)
+# Servicio o protocolo minoritario: menos del 5 % de las filas del lote. Es el
+# umbral habitual para llamar "raro" a un valor categórico.
+PERFIL_UMBRAL_MINORITARIO = _env_float("PERFIL_UMBRAL_MINORITARIO", 0.05)
+# Par origen-destino raro: aparece en a lo más 2 filas del lote. Un par que se
+# ve una o dos veces en una ventana no forma parte del tráfico recurrente.
+PERFIL_PAR_RARO_MAX_FILAS = _env_int("PERFIL_PAR_RARO_MAX_FILAS", 2)
+# Transferencia atípica: bytes totales por encima del percentil 95 del lote,
+# solo si hay al menos 20 filas con bytes (con menos, el percentil no es
+# estable).
+PERFIL_PERCENTIL_BYTES = _env_float("PERFIL_PERCENTIL_BYTES", 95.0)
+PERFIL_MIN_FILAS_PERCENTIL = _env_int("PERFIL_MIN_FILAS_PERCENTIL", 20)
+# Filas completas de flujos minoritarios que se entregan al modelo (tope de
+# costo). Si hay más, se declaran omitidas.
+PERFIL_MAX_FILAS_MINORITARIAS = _env_int("PERFIL_MAX_FILAS_MINORITARIAS", 60)
+# Orígenes que se detallan en el perfil (los más activos).
+PERFIL_MAX_ORIGENES = _env_int("PERFIL_MAX_ORIGENES", 20)
+# En UDP e ICMP no hay handshake: el estado S0 (sin respuesta) no es un intento
+# fallido. Antes, cada consulta DNS sin respuesta contaba como fallo y como
+# `evento_critico` (280 de 300 en un lote UWF de desarrollo).
+UDP_S0_NO_ES_FALLO = _env_bool("UDP_S0_NO_ES_FALLO", True)
+# BGL: el generador de casos retira el campo de alerta (evita la fuga de la
+# etiqueta). El enriquecedor exigía ese campo y no se aplicaba nunca
+# (cobertura 0 %). Con esto el campo pasa a ser opcional.
+BGL_ALERTA_OPCIONAL = _env_bool("BGL_ALERTA_OPCIONAL", True)
+
+# --- M6: evidencia por grupos ----------------------------------------------
+EVIDENCIA_POR_GRUPOS = _env_bool("EVIDENCIA_POR_GRUPOS", True)
+
+# --- M7: mitigación con contexto y límites ---------------------------------
+MITIGACION_CON_CONTEXTO = _env_bool("MITIGACION_CON_CONTEXTO", True)
+VALIDACION_COMANDOS_ESTRICTA = _env_bool("VALIDACION_COMANDOS_ESTRICTA", True)
+# Único directorio donde un comando propuesto puede escribir o redirigir.
+MITIGACION_DIR_SALIDA = os.environ.get("MITIGACION_DIR_SALIDA", "/var/tmp/nodex")
+
+# --- M8: veredicto preliminar y clasificación detallada --------------------
+VEREDICTO_PRELIMINAR = _env_bool("VEREDICTO_PRELIMINAR", True)
+VEREDICTOS = ("incidente_seguridad", "anomalia_operativa", "normal")
+
+# --- M9: generador UWF ------------------------------------------------------
+# Las filas rebasadas usan el mismo formato de `ts` y `datetime` que el fondo
+# (representación corta del número y microsegundos derivados de `ts`). Antes
+# `datetime` quedaba en milisegundos y `ts` con 6 decimales fijos, lo que
+# distinguía las filas inyectadas. Solo afecta a casos generados de nuevo.
+UWF_REBASE_FORMATO_FONDO = _env_bool("UWF_REBASE_FORMATO_FONDO", True)
+
+
+# =============================================================================
+# NODEX final, Fase B (nov-2026): arquitectura. Un interruptor por mejora; los
+# valores por omisión son los del sistema final. Ver docs/arquitectura_nodex_final.md.
+# =============================================================================
+
+# --- B3: RAG por hipótesis ------------------------------------------------------
+# Nuevo orden del grafo: triage -> RAG -> selector. La consulta de técnicas MITRE
+# usa el texto de la hipótesis (el diagnóstico), no la firma del lote; sin
+# hipótesis de seguridad no se consultan técnicas. El triage diagnostica en una
+# sola pasada (ya no vuelve del RAG). Apagado, el grafo es el de la Fase A.
+RAG_POR_HIPOTESIS = _env_bool("RAG_POR_HIPOTESIS", True)
+
+# --- B2: ciclo de corrección tras el auditor -------------------------------------
+CORRECCION_AUDITOR = _env_bool("CORRECCION_AUDITOR", True)
+MAX_CORRECCIONES_AUDITOR = _env_int("MAX_CORRECCIONES_AUDITOR", 1)
+
+# --- B4: memoria histórica de la organización -------------------------------------
+# Consulta histórica siempre activa (si la colección de patrones existe y no está
+# vacía): el triage y el auditor reciben los k casos más parecidos, con su
+# etiqueta y una descripción de por qué la tienen. Representación del lote con
+# los grupos con señal y su composición (B3), y exclusión de cualquier patrón
+# que comparta registros fuente con el lote analizado.
+HISTORICO_ACTIVO = _env_bool("HISTORICO_ACTIVO", True)
+HISTORICO_K = _env_int("HISTORICO_K", 3)
+
+# --- B5: eventos reconstruidos por categoría --------------------------------------
+EVENTOS_POR_CATEGORIA = _env_bool("EVENTOS_POR_CATEGORIA", True)
+CATEGORIAS_EVENTO = ("incidente", "anomalia_operativa", "contexto")
+
+# =============================================================================
+# NODEX final, Fase B.1 (nov-2026). En la evaluación de desarrollo de la Fase B
+# los dos sistemas siguieron la etiqueta de los k casos más parecidos: en
+# reconocimiento por DNS los vecinos más cercanos eran de la clase contraria.
+# =============================================================================
+
+# --- B.1-1: memoria contrastiva por lote --------------------------------------------
+# La consulta histórica devuelve los k más parecidos de CADA clase (normal y
+# anómala/maliciosa) del mismo tipo de lote (red o texto; aquí, mismo dataset), y
+# se presentan como comparación, no como votación. Apagado: los k más parecidos
+# sin distinguir clase (Fase B, HISTORICO_K).
+HISTORICO_CONTRASTIVO = _env_bool("HISTORICO_CONTRASTIVO", True)
+HISTORICO_K_POR_CLASE = _env_int("HISTORICO_K_POR_CLASE", 2)
+
+# --- B.1-2: memoria por grupo de eventos ---------------------------------------------
+# Grupos etiquetados (malicioso con su táctica / benigno), construidos offline a
+# partir de desarrollo (`src/experimentation/knowledge/memoria_grupos.py`). Para
+# cada grupo con señal del lote se recupera el grupo malicioso y el benigno más
+# parecidos, con exclusión por solapamiento de registros. Solo logs de red: la
+# representación es de flujos (protocolo, servicio, estados, ventana).
+MEMORIA_GRUPOS_ACTIVA = _env_bool("MEMORIA_GRUPOS_ACTIVA", True)
+MEMORIA_GRUPOS_PATH = os.environ.get("MEMORIA_GRUPOS_PATH",
+                                     "./experiments/knowledge/memoria_grupos_v1/memoria_grupos.json")
+
+# --- Auditor reforzado (configuración final, 12-nov-2026) ----------------------------
+# Los grupos con señal del lote los evalúa el propio auditor (el agente cazador de
+# la Fase B se eliminó; decisión en docs/experimentacion/bitacora_desarrollo_nodex_final.md).
+# El auditor recibe, en un bloque destacado, las filas completas de cada grupo con
+# señal (`src/tools/grupos_con_senal.py`), su motivo factual y sus referentes de la
+# memoria de grupos, más el comportamiento dominante del lote; la lista de
+# verificación de patrones MITRE; y evalúa cada grupo (explicación benigna,
+# explicación maliciosa, patrón de la lista) ANTES del veredicto (`evaluacion_grupos`).
+AUDITOR_REFORZADO = _env_bool("AUDITOR_REFORZADO", True)
+# a) Cada grupo llega con el motivo FACTUAL de su señal (conteos del lote).
+GRUPOS_MOTIVO_FACTUAL = _env_bool("GRUPOS_MOTIVO_FACTUAL", True)
+# b) Lista de verificación general de patrones observables (MITRE ATT&CK): por cada
+#    grupo, qué patrón calza o que ninguno calza.
+LISTA_PATRONES_MITRE = _env_bool("LISTA_PATRONES_MITRE", True)
+# Topes del bloque: grupos y filas totales. 15 grupos y 200 filas cubren las señales
+# de un lote típico (en desarrollo, 3-5 grupos con señal) sin que un lote anómalo
+# muy grande dispare el costo.
+GRUPOS_SENAL_MAX_GRUPOS = _env_int("GRUPOS_SENAL_MAX_GRUPOS", 15)
+GRUPOS_SENAL_MAX_FILAS = _env_int("GRUPOS_SENAL_MAX_FILAS", 200)
+
+# --- Agente único como estudio de ablación de arquitectura (13-nov-2026) -----------------
+# El agente único recibe, en su única llamada, el mismo bloque de grupos con señal que el
+# auditor reforzado (`bloque_grupos`, mismas filas, motivo factual, referentes de la memoria de
+# grupos y comportamiento dominante), la misma lista de patrones MITRE y la misma instrucción de
+# evaluar cada grupo antes del veredicto; su salida incluye `evaluacion_grupos`. La única
+# diferencia con NODEX es la arquitectura. Apagado: el agente único de la Fase B.1.
+AGENTE_UNICO_GRUPOS_CON_SENAL = _env_bool("AGENTE_UNICO_GRUPOS_CON_SENAL", True)
 
 
 def validate_config() -> None:

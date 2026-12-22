@@ -9,7 +9,7 @@ import time
 from src.config import CONFIDENCE_THRESHOLD
 from src.graph.build_graph import build_graph
 from src.output_contract import campos_d11, construir_evidencia
-from src.telemetry import medir_ejecucion, resumen_telemetria
+from src.telemetry import medir_ejecucion, medir_pasos, resumen_telemetria
 from src.tools.aggregation import firma_lote, preprocesar_lote
 from src.tools.reputation import ReputationCache, corroborar_ips
 from src.tools.tool_consultar_rag import ltm  # instancia compartida de LongTermMemory
@@ -93,6 +93,58 @@ def _metadatos_desde_v2(resultado, v2: dict) -> tuple[dict, list, list]:
     return metadatos, v2["warnings"], muestras_lista
 
 
+def _consultar_memoria_historica(resultado, analisis: dict) -> dict:
+    """B4 (NODEX final): los k casos históricos más parecidos, sin solapamiento.
+
+    Siempre activa si `HISTORICO_ACTIVO` y la colección de patrones tiene casos.
+    La consulta es la misma para NODEX y para el agente único (los dos pasan por
+    `_preparar_estado_inicial`). Devuelve también la representación consultada y
+    los patrones excluidos por compartir registros con el lote.
+    """
+    from src.config import HISTORICO_ACTIVO, HISTORICO_CONTRASTIVO, HISTORICO_K, HISTORICO_K_POR_CLASE
+    from src.tools.memoria_historica import consultar_historicos, huellas_registros, representacion_lote
+    vacio = {"casos": [], "excluidos_por_solapamiento": [], "consultados": 0, "representacion": ""}
+    if not HISTORICO_ACTIVO:
+        return vacio
+    representacion = representacion_lote(analisis["perfil_lote"], analisis["grupos_evidencia"],
+                                         analisis["contenido_lote"])
+    # B.1-1: memoria contrastiva (k por clase, mismo tipo de lote).
+    extra = ({"k_por_clase": HISTORICO_K_POR_CLASE, "tipo": analisis["perfil_lote"].get("tipo")}
+             if HISTORICO_CONTRASTIVO else {})
+    try:
+        resultado_consulta = consultar_historicos(ltm.patterns, representacion,
+                                                  huellas_registros(resultado.events), HISTORICO_K, **extra)
+    except Exception as e:  # noqa: BLE001 - la memoria es contexto: su falla no detiene el análisis
+        print(f"   ⚠️ No se pudo consultar la memoria histórica: {e}")
+        return dict(vacio, representacion=representacion, error=str(e))
+    return dict(resultado_consulta, representacion=representacion)
+
+
+def _consultar_memoria_grupos(resultado, analisis: dict) -> dict:
+    """B.1-2 (NODEX final): para cada grupo con señal de un lote de red, el grupo malicioso y el
+    benigno más parecidos de la memoria de grupos, sin solapamiento de registros.
+
+    Determinístico y común a NODEX (auditor) y al agente único. Vacío en logs de texto, sin
+    grupos con señal o sin la memoria.
+    """
+    from src.config import MEMORIA_GRUPOS_ACTIVA, MEMORIA_GRUPOS_PATH
+    from src.tools import memoria_grupos as mg
+    from src.tools.memoria_historica import huellas_registros
+    vacio = {"por_grupo": {}, "excluidos_por_solapamiento": [], "consultados": 0}
+    if not MEMORIA_GRUPOS_ACTIVA or (analisis.get("perfil_lote") or {}).get("tipo") != "red":
+        return vacio
+    try:
+        memoria = mg.cargar_memoria(MEMORIA_GRUPOS_PATH)
+        if memoria is None:
+            return dict(vacio, error=f"no existe la memoria de grupos {MEMORIA_GRUPOS_PATH}")
+        consultas = mg.grupos_con_senal_red(list(resultado.events), analisis)
+        salida = mg.consultar_memoria_grupos(memoria, consultas, huellas_registros(resultado.events), ltm._ef)
+        return dict(salida, memoria=memoria.get("nombre"))
+    except Exception as e:  # noqa: BLE001 - la memoria es contexto: su falla no detiene el análisis
+        print(f"   ⚠️ No se pudo consultar la memoria de grupos: {e}")
+        return dict(vacio, error=str(e))
+
+
 def _preparar_estado_inicial(raw_logs: str, thread_id: str | None = None):
     """Agregación determinística + corroboración de IPs, común a
     `analizar_lote` (CLI/informe) y `analizar_lote_stream` (interfaz web,
@@ -111,12 +163,46 @@ def _preparar_estado_inicial(raw_logs: str, thread_id: str | None = None):
     resumen["reputacion_ips"] = corroborar_ips(ips, get_ip_cache()) if ips else {}
 
     metadatos, advertencias, muestras = _metadatos_desde_v2(_resultado, v2)
-    evidencia, omitidos = construir_evidencia(_resultado)
+    # NODEX final, Fase A: perfil determinístico (M2), grupos de evidencia (M6)
+    # y contenido del lote para el triage (M1). Se calculan aquí, una vez, para
+    # que NODEX y el agente único (que también usa esta función) reciban lo
+    # mismo. El perfil va dentro del resumen: `acotar_resumen_para_prompt` lo
+    # conserva y llega a los dos.
+    from src.config import CONTEXTO_LOTE_COMPLETO, EVIDENCIA_POR_GRUPOS, PERFIL_LOTE_ACTIVO
+    from src.preprocessing.perfil_lote import analizar_lote as analizar_perfil
+    analisis = analizar_perfil(_resultado)
+    if PERFIL_LOTE_ACTIVO:
+        resumen["perfil_lote"] = analisis["perfil_lote"]
+    grupos = analisis["grupos_evidencia"] if EVIDENCIA_POR_GRUPOS else []
+    evidencia, omitidos = construir_evidencia(
+        _resultado, grupo_de=analisis["group_id_por_registro"] if EVIDENCIA_POR_GRUPOS else None)
     firma = firma_lote(resumen, metadatos)
+    historico = _consultar_memoria_historica(_resultado, analisis)
+    memoria_grupos = _consultar_memoria_grupos(_resultado, analisis)
 
     input_inicial = {
         "evidencia_logs": evidencia,
         "evidencia_logs_omitidos": omitidos,
+        # --- NODEX final, Fase A ---
+        "grupos_evidencia": grupos,
+        "contenido_lote": analisis["contenido_lote"] if CONTEXTO_LOTE_COMPLETO else {},
+        "veredicto_preliminar": None,
+        "justificacion_veredicto_preliminar": "",
+        "invalid_evidence_group_count": 0,
+        "comandos_rechazados": [],
+        # --- NODEX final, Fase B ---
+        "casos_historicos": historico["casos"],
+        "historico_consulta": {k: v for k, v in historico.items() if k != "casos"},
+        # --- NODEX final, Fase B.1 ---
+        "memoria_grupos": memoria_grupos["por_grupo"],
+        "memoria_grupos_consulta": {k: v for k, v in memoria_grupos.items() if k != "por_grupo"},
+        "veredicto_consolidado": None,
+        "consulta_mitre": "",
+        "evaluacion_grupos": [],
+        "diagnostico_inicial": "",
+        "diagnostico_corregido": "",
+        "correcciones_auditor": 0,
+        "historial_correcciones": [],
         "eventos_reconstruidos": [],
         "secuencia_temporal": [],
         "tecnicas_atribuidas": [],
@@ -206,8 +292,9 @@ def _analizar_lote(raw_logs: str, thread_id: str | None = None) -> dict:
 
 def analizar_lote_stream(raw_logs: str, thread_id: str | None = None):
     """Emite avances y reporte final, midiendo la ejecución completa."""
-    with medir_ejecucion():
-        yield from _analizar_lote_stream(raw_logs, thread_id)
+    # `medir_pasos` y no `medir_ejecucion`: este generador lo avanza por pasos el servidor web, cada uno en
+    # un contexto distinto (ver su docstring).
+    yield from medir_pasos(_analizar_lote_stream(raw_logs, thread_id))
 
 
 def _analizar_lote_stream(raw_logs: str, thread_id: str | None = None):
